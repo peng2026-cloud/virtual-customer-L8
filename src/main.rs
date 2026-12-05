@@ -1,5 +1,5 @@
 use rand::Rng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Please set the ORDERS_PER_HOUR environment variable");
         std::process::exit(1);
     }
+
+    // The catalog comes from product-service, so every order uses real product ids and prices.
+    let product_service_url = env::var("PRODUCT_SERVICE_URL")
+        .unwrap_or_else(|_| "http://localhost:3002/".to_string());
 
     println!("Orders to submit per hour: {}", orders_per_hour);
 
@@ -47,28 +51,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // generate a random customer id
         let customer_id = (rand::thread_rng().gen_range(1000000000..2147483647)).to_string();
 
-        // generate a random number of items to order
-        let number_of_items = rand::thread_rng().gen_range(1..5);
+        // load the current catalog; skip this round if product-service is not reachable
+        let catalog: Vec<Product> = match client
+            .get(product_service_url.clone())
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.text())
+        {
+            Ok(body) => serde_json::from_str(&body).unwrap_or_default(),
+            Err(err) => {
+                println!("Failed to load the catalog: {}", err);
+                Vec::new()
+            }
+        };
+        if catalog.is_empty() {
+            thread::sleep(sleep_duration);
+            continue;
+        }
 
-        // create a vector to hold the items
-        let mut items = Vec::new();
-
-        // generate a random item for each item
-        items.append(
-            &mut (0..number_of_items)
-                .map(|_| {
-                    let product_id = rand::thread_rng().gen_range(1..10);
-                    let quantity = rand::thread_rng().gen_range(1..5);
-                    let price = rand::thread_rng().gen_range(1.0..100.0);
-
-                    Item {
-                        product_id,
-                        quantity,
-                        price,
-                    }
-                })
-                .collect(),
-        );
+        // 1 to 3 different products, 1 to 2 units each, at the catalog price
+        let number_of_items = rand::thread_rng().gen_range(1..=3);
+        let mut items: Vec<Item> = Vec::new();
+        while items.len() < number_of_items.min(catalog.len()) {
+            let product = &catalog[rand::thread_rng().gen_range(0..catalog.len())];
+            if items.iter().any(|i| i.product_id == product.id) {
+                continue;
+            }
+            items.push(Item {
+                product_id: product.id,
+                quantity: rand::thread_rng().gen_range(1..=2),
+                price: product.price,
+            });
+        }
 
         let order = Order { customer_id, items };
         let serialized_order = serde_json::to_string(&order)?;
@@ -116,5 +130,11 @@ struct Item {
     #[serde(rename = "productId")]
     product_id: u32,
     quantity: u32,
+    price: f32,
+}
+
+#[derive(Deserialize, Debug)]
+struct Product {
+    id: u32,
     price: f32,
 }
